@@ -113,13 +113,27 @@ def main() -> int:
         ui_section = ('const HIDDEN_UI_OPTIONS: &[&str] = &[\n'
                       + "".join(f'    "{k}",\n' for k in hidden_ui)
                       + '];')
-        ui_init = ('    let mut builtin = config::BUILTIN_SETTINGS.write().unwrap();\n'
-                   '    for k in HIDDEN_UI_OPTIONS {\n'
+        ui_init = ('    for k in HIDDEN_UI_OPTIONS {\n'
                    '        builtin.insert(k.to_string(), "Y".to_string());\n'
                    '    }\n')
     else:
         ui_section = 'const HIDDEN_UI_OPTIONS: &[&str] = &[];'
         ui_init = ''
+
+    # --- forced one-way policy ---------------------------------------------
+    # Upstream connection.rs reads these via crate::get_builtin_option(), which
+    # consults config::BUILTIN_SETTINGS (not HARD_SETTINGS / OVERWRITE_SETTINGS).
+    # Writing them here locks controlled-end -> controller clipboard and file
+    # transfers for every build; no client-side setting can disable them.
+    one_way_section = ('const LOCKED_ONE_WAY_OPTIONS: &[(&str, &str)] = &[\n'
+                       '    ("one-way-clipboard-redirection", "Y"),\n'
+                       '    ("one-way-file-transfer", "Y"),\n'
+                       '];')
+    builtin_init = ('    let mut builtin = config::BUILTIN_SETTINGS.write().unwrap();\n'
+                    + ui_init
+                    + '    for (k, v) in LOCKED_ONE_WAY_OPTIONS {\n'
+                    '        builtin.insert(k.to_string(), v.to_string());\n'
+                    '    }\n')
 
     # --- preset password ---------------------------------------------------
     if preset_password:
@@ -165,6 +179,8 @@ const OBFUSCATION_KEY: u8 = {XOR_KEY:#04x};
 
 {ui_section}
 
+{one_way_section}
+
 {pw_consts}fn deobfuscate(data: &[u8]) -> String {{
     String::from_utf8(data.iter().map(|b| b ^ OBFUSCATION_KEY).collect::<Vec<u8>>())
         .unwrap_or_default()
@@ -178,7 +194,7 @@ pub fn unattended_hide_cm() -> bool {{
 }}
 
 pub fn init() {{
-{ui_init}{pw_init}    let mut settings = config::OVERWRITE_SETTINGS.write().unwrap();
+{builtin_init}{pw_init}    let mut settings = config::OVERWRITE_SETTINGS.write().unwrap();
     for (k, v) in LOCKED_SERVER_OPTIONS {{
         settings
             .entry(k.to_string())
