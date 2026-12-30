@@ -1,0 +1,454 @@
+name: Build macOS Custom Client
+
+# Builds both x86_64 and aarch64 DMGs from upstream 1.5.5 with our patches and
+# embedded config, following upstream's macOS toolchain split (Flutter 3.24.5
+# for x86_64, 3.44.9 for aarch64, Rust 1.81).
+#
+# Signing is ad-hoc (-s -) because this fork has no Apple Developer Program
+# membership. Every Mach-O inside RustDesk.app and the DMG itself is signed so
+# Apple Silicon can execute it; Gatekeeper still requires a one-time "Still
+# Open" in System Settings > Privacy & Security on first launch (and after
+# each update). Unsigned/Developer-ID-signed packages are not produced here.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      upstream_ref:
+        required: false
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. 1.5.5-1)'
+        required: true
+        type: string
+      upstream_ref:
+        description: 'Upstream source ref (defaults to the release tag)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  MAC_RUST_VERSION: "1.81"
+  FLUTTER_VERSION: "3.24.5"
+  FLUTTER_MACOS_ARM_VERSION: "3.44.9"
+  BRIDGE_FLUTTER_VERSION: "3.22.3"
+  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  UPSTREAM_REPO: "rustdesk/rustdesk"
+  SOURCE_REF: ${{ inputs.upstream_ref || inputs.tag }}
+  TAG_NAME: "${{ inputs.tag }}"
+  VERSION: "${{ inputs.tag }}"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+
+jobs:
+  generate-bridge:
+    name: Generate bridge for Flutter ${{ matrix.flutter_version }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flutter_version: "3.22.3"
+            artifact_name: bridge-artifact-macos-x86_64
+          - flutter_version: "3.44.9"
+            artifact_name: bridge-artifact-macos-aarch64
+    steps:
+      - name: Checkout upstream source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            clang cmake curl gcc g++ git libclang-dev \
+            libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # 1.5.5
+        with:
+          toolchain: ${{ env.MAC_RUST_VERSION }}
+          targets: x86_64-unknown-linux-gnu
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: bridge-macos
+
+      - name: Cache bridge deps
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/flutter_rust_bridge
+          key: bridge-macos-${{ matrix.flutter_version }}
+
+      - name: Install flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ matrix.flutter_version }}
+          cache: true
+
+      - name: Install flutter rust bridge deps
+        shell: bash
+        run: |
+          cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          if [ "${{ matrix.flutter_version }}" = "3.22.3" ]; then
+            sed -i -E -e 's/(extended_text:[[:space:]]*)[0-9]+\.[0-9]+\.[0-9]+/\113.0.0/g' flutter/pubspec.yaml
+            git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          else
+            bash .github/patches/apply_flutter_3.44_source_patches.sh
+          fi
+          pushd flutter && flutter pub get --enforce-lockfile && popd
+
+      - name: Generate bridge
+        shell: bash
+        run: |
+          ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+      - name: Upload bridge artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          retention-days: 3
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+            ./flutter/macos/Runner/bridge_generated.h
+            ./flutter/ios/Runner/bridge_generated.h
+
+  build-macos:
+    name: Build ${{ matrix.job.arch }}
+    needs: [generate-bridge]
+    runs-on: ${{ matrix.job.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - target: x86_64-apple-darwin
+            os: macos-26-intel
+            arch: x86_64
+            flutter_version: "3.24.5"
+            bridge_artifact: bridge-artifact-macos-x86_64
+            extra_build_args: ""
+            extra_cargo_features: ""
+          - target: aarch64-apple-darwin
+            os: macos-26
+            arch: aarch64
+            flutter_version: "3.44.9"
+            bridge_artifact: bridge-artifact-macos-aarch64
+            extra_build_args: "--screencapturekit"
+            extra_cargo_features: ",screencapturekit"
+    env:
+      RD_ID_SERVER: ${{ secrets.RD_ID_SERVER }}
+      RD_RELAY_SERVER: ${{ secrets.RD_RELAY_SERVER }}
+      RD_API_SERVER: ${{ secrets.RD_API_SERVER }}
+      RD_KEY: ${{ secrets.RD_KEY }}
+      RD_PRESET_PASSWORD: ${{ secrets.RD_PRESET_PASSWORD }}
+      RD_RELEASE_REPO: ${{ secrets.RD_RELEASE_REPO }}
+      RD_WEBSOCKET_ID: ${{ secrets.RD_WEBSOCKET_ID }}
+      RD_WEBSOCKET_RELAY: ${{ secrets.RD_WEBSOCKET_RELAY }}
+      RD_HIDE_NETWORK_UI: ${{ secrets.RD_HIDE_NETWORK_UI }}
+      RD_ALLOW_HIDE_CM: ${{ secrets.RD_ALLOW_HIDE_CM }}
+      UPDATE_SIGNING_SEED_HEX: ${{ secrets.UPDATE_SIGNING_SEED_HEX }}
+    steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          if ! printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'; then
+            echo "::error::invalid tag: $VERSION"
+            exit 1
+          fi
+          if ! printf '%s' "$SOURCE_REF" | grep -qE '^[A-Za-z0-9._/-]+$'; then
+            echo "::error::invalid upstream ref: $SOURCE_REF"
+            exit 1
+          fi
+
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout upstream source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Checkout this pipeline repo (for patches)
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: pipeline
+          persist-credentials: false
+
+      - name: Install build runtime
+        run: |
+          brew install llvm create-dmg
+          if command -v pkg-config &>/dev/null; then
+            echo "pkg-config is already installed"
+          else
+            brew install pkg-config
+          fi
+
+      - name: Install NASM 2.16.03
+        shell: bash
+        run: |
+          # NASM 3.x removes CLI options required by aom; pin 2.16.03 as upstream does.
+          wget https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          echo "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm-2.16.03-macosx.zip" | shasum -a 256 -c -
+          unzip nasm-2.16.03-macosx.zip
+          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+          nasm --version
+
+      - name: Patch flutter (x86_64 / Flutter 3.24.5)
+        if: matrix.job.arch == 'x86_64'
+        run: |
+          cd $(dirname $(dirname $(which flutter)))
+          git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+
+      - name: Workaround for flutter issue
+        shell: bash
+        run: |
+          cd "$(dirname "$(which flutter)")"
+          # https://github.com/flutter/flutter/issues/133533
+          perl -pi -e 's/_setFramesEnabledState\(false\);/\/\/_setFramesEnabledState(false);/g' ../packages/flutter/lib/src/scheduler/binding.dart
+          grep -n '_setFramesEnabledState(false);' ../packages/flutter/lib/src/scheduler/binding.dart
+
+      - name: Apply Flutter 3.44 source patches (aarch64)
+        if: matrix.job.arch == 'aarch64'
+        shell: bash
+        run: |
+          brew install gnu-sed
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # 1.5.5
+        with:
+          toolchain: ${{ env.MAC_RUST_VERSION }}
+          targets: ${{ matrix.job.target }}
+          components: "rustfmt"
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v4
+        with:
+          name: ${{ matrix.job.bridge_artifact }}
+          path: ./
+
+      - name: Normalize line endings of patched files
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          import glob
+          files = [
+              "src/lib.rs", "src/core_main.rs", "src/common.rs", "src/ipc.rs",
+              "flutter/lib/desktop/pages/desktop_home_page.dart",
+              "src/update_metadata.rs", "src/updater/artifact.rs",
+          ] + sorted(glob.glob("pipeline/patches/*.patch"))
+          for f in files:
+              try:
+                  data = open(f, "rb").read()
+              except FileNotFoundError:
+                  continue
+              fixed = data.replace(b"\r\n", b"\n")
+              if fixed != data:
+                  open(f, "wb").write(fixed)
+                  print("normalized", f)
+          print("done")
+          PYEOF
+
+      - name: Apply custom client patches
+        shell: bash
+        run: |
+          for p in ./pipeline/patches/*.patch; do
+            echo "Applying $(basename "$p") ..."
+            git apply --whitespace=nowarn --verbose "$p" || {
+              echo "::error::Patch failed: $(basename "$p")"
+              exit 1
+            }
+          done
+          echo "All patches applied."
+
+      - name: Generate embedded config from secrets
+        shell: bash
+        run: |
+          python3 ./pipeline/scripts/gen_embedded_config.py src/embedded_config.rs
+          python3 - <<'PYEOF'
+          s = open('src/embedded_config.rs', encoding='utf-8').read()
+          syms = ['UPDATE_RELEASE_REPO_OWNER', 'UPDATE_RELEASE_REPO_NAME',
+                  'UPDATE_SIGNING_KEY_ID', 'UPDATE_SIGNING_PUBLIC_KEY',
+                  'LOCKED_ONE_WAY_OPTIONS', 'unattended_hide_cm', 'fn init']
+          missing = [k for k in syms if k not in s]
+          print(f'self-check: bytes={len(s)} lines={s.count(chr(10))} missing={missing}')
+          if missing:
+              raise SystemExit('generated embedded_config.rs is incomplete!')
+          block = s.split('UPDATE_SIGNING_PUBLIC_KEY: [u8; 32] = [', 1)[1].split('];', 1)[0]
+          if all(x.strip() == '0x00' for x in block.split(',') if x.strip()):
+              raise SystemExit('UPDATE_SIGNING_SEED_HEX is missing or invalid')
+          PYEOF
+
+      - name: Inject release version (Cargo.toml + Cargo.lock, keep --locked valid)
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, re
+          tag = os.environ['RELEASE_TAG']
+          if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?', tag):
+              raise SystemExit('invalid release tag: ' + tag)
+          s = open('Cargo.toml', encoding='utf-8').read()
+          s = re.sub(r'(?m)^(version\s*=\s*)"[^"]*"', lambda m: m.group(1) + f'"{tag}"', s, count=1)
+          open('Cargo.toml', 'w', encoding='utf-8', newline='').write(s)
+          s = open('Cargo.lock', encoding='utf-8').read()
+          s = re.sub(r'(name = "rustdesk"\r?\nversion = )"[^"]*"', lambda m: m.group(1) + f'"{tag}"', s, count=1)
+          open('Cargo.lock', 'w', encoding='utf-8', newline='').write(s)
+          print('injected release version:', tag)
+          PYEOF
+
+      - name: Setup vcpkg with Github Actions binary cache
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Install vcpkg dependencies
+        shell: bash
+        run: |
+          if ! $VCPKG_ROOT/vcpkg \
+            install \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+              echo "$_1:"
+              echo "======"
+              cat "$_1"
+              echo "======"
+              echo ""
+            done
+            exit 1
+          fi
+          head -n 100 "${VCPKG_ROOT}"/buildtrees/ffmpeg/build-*-osx-rel-out.log || true
+
+      - name: Build rustdesk
+        shell: bash
+        run: |
+          if [ "${{ matrix.job.target }}" = "aarch64-apple-darwin" ]; then
+            MIN_MACOS_VERSION="12.3"
+            perl -pi -e "s/MACOSX_DEPLOYMENT_TARGET=[0-9]+\.[0-9]+/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+            perl -pi -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+            perl -pi -e "s/osx_minimum_system_version = \"[0-9]+\.[0-9]+\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+            perl -pi -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]+\.[0-9]+;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
+            echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}" >> "$GITHUB_ENV"
+          fi
+          ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra_build_args }}
+
+      - name: Check embedded app version
+        shell: bash
+        run: |
+          reported="$(./flutter/build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/RustDesk --version)"
+          echo "reported version: $reported, expected: $VERSION"
+          if [ "$reported" != "$VERSION" ]; then
+            echo "::error::RustDesk reports '$reported', expected '$VERSION'"
+            exit 1
+          fi
+
+      - name: Ad-hoc codesign app and create DMG
+        shell: bash
+        env:
+          DMG_NAME: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg
+        run: |
+          CREATE_DMG="$(command -v create-dmg)"
+          CREATE_DMG="$(readlink -f "$CREATE_DMG")"
+          perl -pi -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
+          # Upstream script accepts "-" as an ad-hoc identity: it signs every
+          # nested Mach-O with --options runtime and the release entitlements.
+          bash ./.github/scripts/sign-macos-app.sh \
+            ./flutter/build/macos/Build/Products/Release/RustDesk.app \
+            - \
+            ./flutter/macos/Runner/Release.entitlements
+          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" \
+            --window-size 800 400 --app-drop-link 600 185 \
+            "$DMG_NAME" ./flutter/build/macos/Build/Products/Release/RustDesk.app
+          codesign --force --options runtime -s - --deep --strict "$DMG_NAME" -vvv
+          codesign --verify --deep --strict --verbose=2 "$DMG_NAME"
+          ls -la "$DMG_NAME"
+
+      - name: Upload unsigned DMG (ad-hoc)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4
+        with:
+          name: rustdesk-custom-macos-${{ matrix.job.arch }}
+          retention-days: 7
+          path: ./rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg
+          if-no-files-found: error
+
+  publish:
+    name: Publish macOS release
+    needs: [build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download DMGs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v4
+        with:
+          pattern: rustdesk-custom-macos-*
+          path: ./dist
+          merge-multiple: true
+
+      - name: Publish DMGs
+        shell: bash
+        env:
+          GH_TOKEN_SELF: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN_PAT: ${{ secrets.RELEASE_PAT }}
+          RELEASE_REPO_VAR: ${{ vars.RELEASE_REPO }}
+          TAG_NAME: ${{ inputs.tag }}
+        run: |
+          set -e
+          if ! printf '%s' "$TAG_NAME" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'; then
+            echo "::error::invalid tag: $TAG_NAME"
+            exit 1
+          fi
+          if [ -n "$RELEASE_REPO_VAR" ] && [ "$RELEASE_REPO_VAR" != "$GITHUB_REPOSITORY" ]; then
+            if ! printf '%s' "$RELEASE_REPO_VAR" | grep -qE '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+              echo "::error::invalid vars.RELEASE_REPO: $RELEASE_REPO_VAR"
+              exit 1
+            fi
+            PUBLISH_REPO="$RELEASE_REPO_VAR"
+            GH_TOKEN="$GH_TOKEN_PAT"
+            if [ -z "$GH_TOKEN" ]; then
+              echo "::error::vars.RELEASE_REPO targets external repository '$PUBLISH_REPO' but RELEASE_PAT is not set."
+              exit 1
+            fi
+          else
+            PUBLISH_REPO="$GITHUB_REPOSITORY"
+            GH_TOKEN="$GH_TOKEN_SELF"
+          fi
+          export GH_TOKEN
+          ls -la ./dist
+          if gh release view "$TAG_NAME" --repo "$PUBLISH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" ./dist/*.dmg --repo "$PUBLISH_REPO" --clobber
+          else
+            gh release create "$TAG_NAME" ./dist/*.dmg \
+              --repo "$PUBLISH_REPO" \
+              --title "$TAG_NAME" --notes "Custom RustDesk client $TAG_NAME (macOS DMGs are ad-hoc signed; first launch requires System Settings > Privacy & Security > Still Open)."
+          fi

@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout upstream source
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: ${{ env.UPSTREAM_REPO }}
           ref: ${{ env.SOURCE_REF }}
@@ -55,24 +55,24 @@ jobs:
             libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # 1.5.5
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: x86_64-unknown-linux-gnu
           components: "rustfmt"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: bridge
 
       - name: Cache bridge deps
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/flutter_rust_bridge
           key: bridge-${{ env.BRIDGE_FLUTTER_VERSION }}
 
       - name: Install flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: "stable"
           flutter-version: ${{ env.BRIDGE_FLUTTER_VERSION }}
@@ -91,7 +91,7 @@ jobs:
           cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
 
       - name: Upload bridge artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4
         with:
           name: bridge-artifact
           retention-days: 3
@@ -108,7 +108,7 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Add MSBuild to PATH
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
 
       - name: Download the source code
         shell: pwsh
@@ -123,7 +123,7 @@ jobs:
           msbuild WindowInjection/WindowInjection.vcxproj -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4
         with:
           name: topmostwindow-artifacts-x64
           retention-days: 3
@@ -146,23 +146,37 @@ jobs:
       RD_WEBSOCKET_ID: ${{ secrets.RD_WEBSOCKET_ID }}
       RD_WEBSOCKET_RELAY: ${{ secrets.RD_WEBSOCKET_RELAY }}
       RD_HIDE_NETWORK_UI: ${{ secrets.RD_HIDE_NETWORK_UI }}
+      RD_ALLOW_HIDE_CM: ${{ secrets.RD_ALLOW_HIDE_CM }}
+      UPDATE_SIGNING_SEED_HEX: ${{ secrets.UPDATE_SIGNING_SEED_HEX }}
     steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          if ! printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'; then
+            echo "::error::invalid tag: $VERSION"
+            exit 1
+          fi
+          if ! printf '%s' "$SOURCE_REF" | grep -qE '^[A-Za-z0-9._/-]+$'; then
+            echo "::error::invalid upstream ref: $SOURCE_REF"
+            exit 1
+          fi
+
       - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@v7
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v7
         with:
           script: |
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
             core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
 
       - name: Checkout upstream source
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: ${{ env.UPSTREAM_REPO }}
           ref: ${{ env.SOURCE_REF }}
           submodules: recursive
 
       - name: Checkout this pipeline repo (for patches)
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           path: pipeline
 
@@ -219,25 +233,20 @@ jobs:
 
       - name: Generate embedded config from secrets
         shell: bash
-        env:
-          RD_ID_SERVER: ${{ secrets.RD_ID_SERVER }}
-          RD_RELAY_SERVER: ${{ secrets.RD_RELAY_SERVER }}
-          RD_API_SERVER: ${{ secrets.RD_API_SERVER }}
-          RD_KEY: ${{ secrets.RD_KEY }}
-          RD_PRESET_PASSWORD: ${{ secrets.RD_PRESET_PASSWORD }}
-          RD_RELEASE_REPO: ${{ secrets.RD_RELEASE_REPO }}
-          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
         run: |
           python3 ./pipeline/scripts/gen_embedded_config.py src/embedded_config.rs
           python3 - <<'EOF'
           s = open('src/embedded_config.rs', encoding='utf-8').read()
           lines = s.count('\n')
           syms = ['UPDATE_RELEASE_REPO_OWNER', 'UPDATE_RELEASE_REPO_NAME',
-                  'unattended_hide_cm', 'fn init', 'LOCKED_SERVER_OPTIONS']
+                  'UPDATE_SIGNING_KEY_ID', 'UPDATE_SIGNING_PUBLIC_KEY',
+                  'LOCKED_ONE_WAY_OPTIONS', 'unattended_hide_cm', 'fn init']
           missing = [k for k in syms if k not in s]
           print(f'self-check: bytes={len(s)} lines={lines} missing={missing}')
           if missing or lines < 30:
               raise SystemExit('generated embedded_config.rs is incomplete!')
+          if '0x00, 0x00, 0x00, 0x00' in s:
+              raise SystemExit('UPDATE_SIGNING_SEED_HEX is missing or invalid; refusing to ship a client that cannot verify updates')
           EOF
 
       - name: Inject release version (Cargo.toml + Cargo.lock, keep --locked valid)
@@ -258,19 +267,19 @@ jobs:
           EOF
 
       - name: Restore bridge files
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v4
         with:
           name: bridge-artifact
           path: ./
 
       - name: Install LLVM and Clang
-        uses: KyleMayes/install-llvm-action@v2
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2
         with:
           version: ${{ env.LLVM_VERSION }}
 
       - name: Install flutter
         id: flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -283,6 +292,7 @@ jobs:
           flutter doctor -v
           flutter precache --windows
           Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
           $engineDir = "$env:FLUTTER_ROOT/bin/cache/artifacts/engine/windows-x64-release"
           if (-not (Test-Path $engineDir)) { throw "Engine dir not found: $engineDir" }
@@ -296,20 +306,20 @@ jobs:
           [[ "${{ env.FLUTTER_VERSION }}" == "3.24.5" ]] && git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # 1.5.5
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: x86_64-pc-windows-msvc
           components: "rustfmt"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: windows-custom-x64
           workspaces: |
             .
 
       - name: Setup vcpkg with Github Actions binary cache
-        uses: lukka/run-vcpkg@v11
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
           vcpkgDirectory: C:\vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
@@ -346,14 +356,12 @@ jobs:
           $lc = (Get-Content src/embedded_config.rs | Measure-Object -Line).Lines
           $sha = (Get-FileHash src/embedded_config.rs -Algorithm SHA256).Hash.Substring(0,16)
           Write-Host "embedded_config.rs regenerated, lines: $lc, sha256: $sha"
-          Write-Host "--- first lines of generated module ---"
-          Get-Content src/embedded_config.rs | ForEach-Object { Write-Host $_ }
-          Write-Host "--- end of generated module ---"
           python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
           mv ./flutter/build/windows/x64/runner/Release ./rustdesk
 
           # Virtual display driver files
           Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') { throw 'usbmmidd_v2.zip: SHA-256 mismatch' }
           Expand-Archive usbmmidd_v2.zip -DestinationPath .
           Remove-Item -Path usbmmidd_v2\Win32 -Recurse
           Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
@@ -397,7 +405,7 @@ jobs:
           fi
 
       - name: Download top most window artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v4
         with:
           name: topmostwindow-artifacts-x64
           path: "./rustdesk"
@@ -411,26 +419,27 @@ jobs:
           python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
           popd
           mkdir -p ./SignOutput
-          mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-x86_64.exe
+          mv ./target/release/rustdesk-portable-packer.exe "./SignOutput/rustdesk-${VERSION}-x86_64.exe"
 
       - name: Add MSBuild to PATH
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
 
       - name: Build msi
         shell: pwsh
         run: |
           pushd ./res/msi
           # MSI ProductVersion only accepts numeric x.y[.z]; strip the pipeline suffix (e.g. 1.4.9-3 -> 1.4.9)
-          $msiVersion = if ('${{ env.VERSION }}' -match '^(\d+\.\d+\.\d+)') { $Matches[1] } else { '${{ env.VERSION }}' }
+          $tag = $env:VERSION
+          $msiVersion = if ($tag -match '^(\d+\.\d+\.\d+)') { $Matches[1] } else { throw "invalid tag: $tag" }
           python preprocess.py --arp -d ../../rustdesk -v $msiVersion
           nuget restore msi.sln
           msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
           $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
-          mv $msi.FullName ../../SignOutput/rustdesk-${{ env.VERSION }}-x86_64.msi
+          mv $msi.FullName "../../SignOutput/rustdesk-${tag}-x86_64.msi"
           sha256sum ../../SignOutput/rustdesk-*.msi
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4
         with:
           name: rustdesk-custom-windows-x64
           retention-days: 7
@@ -446,7 +455,7 @@ jobs:
       contents: write # create/update the Release in this repository
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v4
         with:
           name: rustdesk-custom-windows-x64
           path: ./dist
@@ -459,10 +468,15 @@ jobs:
           # instead; that requires the RELEASE_PAT secret with Contents:write.
           GH_TOKEN_SELF: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN_PAT: ${{ secrets.RELEASE_PAT }}
+          RELEASE_REPO_VAR: ${{ vars.RELEASE_REPO }}
         run: |
           ls -la ./dist
-          if [ -n "${{ vars.RELEASE_REPO }}" ] && [ "${{ vars.RELEASE_REPO }}" != "${GITHUB_REPOSITORY}" ]; then
-            PUBLISH_REPO="${{ vars.RELEASE_REPO }}"
+          if [ -n "$RELEASE_REPO_VAR" ] && [ "$RELEASE_REPO_VAR" != "$GITHUB_REPOSITORY" ]; then
+            if ! printf '%s' "$RELEASE_REPO_VAR" | grep -qE '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+              echo "::error::vars.RELEASE_REPO must be owner/repo, got: $RELEASE_REPO_VAR"
+              exit 1
+            fi
+            PUBLISH_REPO="$RELEASE_REPO_VAR"
             GH_TOKEN="$GH_TOKEN_PAT"
             if [ -z "$GH_TOKEN" ]; then
               echo "::error::vars.RELEASE_REPO targets external repository '${PUBLISH_REPO}' but secret RELEASE_PAT is not set."
@@ -500,8 +514,13 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag }}
         run: |
-          TITLE="Build failed for ${{ inputs.tag }}"
+          if ! printf '%s' "$TAG_NAME" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'; then
+            echo "::error::invalid tag: $TAG_NAME"
+            exit 1
+          fi
+          TITLE="Build failed for ${TAG_NAME}"
           EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open \
             --search "${TITLE} in:title" --json number --jq 'length')
           if [ "$EXISTING" -eq 0 ]; then

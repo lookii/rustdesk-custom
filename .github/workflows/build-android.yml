@@ -19,7 +19,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   RUST_VERSION: "1.75"
@@ -35,12 +35,6 @@ env:
   TAG_NAME: "${{ inputs.tag }}"
   VERSION: "${{ inputs.tag }}"
   VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
-  # Secrets cannot be referenced from an 'if', so they are surfaced here and
-  # the signing steps test the environment instead.
-  SIGN_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
-  SIGN_ALIAS: ${{ secrets.ANDROID_ALIAS }}
-  SIGN_STORE_PASSWORD: ${{ secrets.ANDROID_KEY_STORE_PASSWORD }}
-  SIGN_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
 
 jobs:
   generate-bridge:
@@ -48,7 +42,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout upstream source
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: ${{ env.UPSTREAM_REPO }}
           ref: ${{ env.SOURCE_REF }}
@@ -62,24 +56,24 @@ jobs:
             libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # 1.5.5
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: x86_64-unknown-linux-gnu
           components: "rustfmt"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: bridge
 
       - name: Cache bridge deps
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/flutter_rust_bridge
           key: bridge-android-${{ env.BRIDGE_FLUTTER_VERSION }}
 
       - name: Install flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: "stable"
           flutter-version: ${{ env.BRIDGE_FLUTTER_VERSION }}
@@ -96,7 +90,7 @@ jobs:
           cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
 
       - name: Upload bridge artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4
         with:
           name: bridge-artifact-android
           retention-days: 3
@@ -132,7 +126,7 @@ jobs:
             cxx_dir: arm-linux-androideabi
     steps:
       - name: Free disk space
-        uses: jlumbroso/free-disk-space@v1.3.1
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
         with:
           tool-cache: false
           android: false
@@ -143,21 +137,21 @@ jobs:
           swap-storage: false
 
       - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@v7
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v7
         with:
           script: |
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
             core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
 
       - name: Checkout upstream source
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: ${{ env.UPSTREAM_REPO }}
           ref: ${{ env.SOURCE_REF }}
           submodules: recursive
 
       - name: Checkout this pipeline repo (for patches)
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           path: pipeline
 
@@ -217,18 +211,23 @@ jobs:
           RD_WEBSOCKET_ID: ${{ secrets.RD_WEBSOCKET_ID }}
           RD_WEBSOCKET_RELAY: ${{ secrets.RD_WEBSOCKET_RELAY }}
           RD_HIDE_NETWORK_UI: ${{ secrets.RD_HIDE_NETWORK_UI }}
-          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          RD_ALLOW_HIDE_CM: ${{ secrets.RD_ALLOW_HIDE_CM }}
+          UPDATE_SIGNING_SEED_HEX: ${{ secrets.UPDATE_SIGNING_SEED_HEX }}
         run: |
           python3 ./pipeline/scripts/gen_embedded_config.py src/embedded_config.rs
           python3 - <<'PYEOF'
           s = open('src/embedded_config.rs', encoding='utf-8').read()
           lines = s.count('\n')
           syms = ['UPDATE_RELEASE_REPO_OWNER', 'UPDATE_RELEASE_REPO_NAME',
-                  'unattended_hide_cm', 'fn init', 'LOCKED_SERVER_OPTIONS']
+                  'UPDATE_SIGNING_KEY_ID', 'UPDATE_SIGNING_PUBLIC_KEY',
+                  'LOCKED_ONE_WAY_OPTIONS', 'unattended_hide_cm', 'fn init']
           missing = [k for k in syms if k not in s]
           print(f'self-check: bytes={len(s)} lines={lines} missing={missing}')
           if missing or lines < 30:
               raise SystemExit('generated embedded_config.rs is incomplete!')
+          block = s.split('UPDATE_SIGNING_PUBLIC_KEY: [u8; 32] = [', 1)[1].split('];', 1)[0]
+          if all(x.strip() == '0x00' for x in block.split(',') if x.strip()):
+              raise SystemExit('UPDATE_SIGNING_SEED_HEX is missing or invalid')
           PYEOF
 
       - name: Inject release version (Cargo.toml + Cargo.lock, keep --locked valid)
@@ -243,6 +242,8 @@ jobs:
           python3 - <<'EOF'
           import os, re
           tag = os.environ['RELEASE_TAG']
+          if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?', tag):
+              raise SystemExit('invalid release tag: ' + tag)
           s = open('Cargo.toml', encoding='utf-8').read()
           s = re.sub(r'(?m)^(version\s*=\s*)"[^"]*"', lambda m: m.group(1) + f'"{tag}"', s, count=1)
           open('Cargo.toml', 'w', encoding='utf-8', newline='').write(s)
@@ -253,7 +254,7 @@ jobs:
           EOF
 
       - name: Restore bridge files
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v4
         with:
           name: bridge-artifact-android
           path: ./
@@ -271,7 +272,7 @@ jobs:
             openjdk-17-jdk-headless pkg-config tree wget
 
       - name: Install flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -283,14 +284,14 @@ jobs:
             git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
 
-      - uses: nttld/setup-ndk@v1
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         id: setup-ndk
         with:
           ndk-version: ${{ env.NDK_VERSION }}
           add-to-path: true
 
       - name: Setup vcpkg with Github Actions binary cache
-        uses: lukka/run-vcpkg@v11
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
           vcpkgDirectory: /opt/artifacts/vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
@@ -307,12 +308,12 @@ jobs:
           fi
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # 1.5.5
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: "rustfmt"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: rustdesk-lib-cache-android
           key: ${{ matrix.target }}
@@ -358,34 +359,73 @@ jobs:
           echo "ANDROID_SIGN_TOOL_VERSION=$BUILD_TOOL_VERSION" >> "$GITHUB_ENV"
           echo "using build-tools $BUILD_TOOL_VERSION"
 
+      - name: Verify Android signing secrets
+        shell: bash
+        env:
+          SIGN_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
+          SIGN_ALIAS: ${{ secrets.ANDROID_ALIAS }}
+          SIGN_STORE_PASSWORD: ${{ secrets.ANDROID_KEY_STORE_PASSWORD }}
+          SIGN_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          MISSING=""
+          [ -n "$SIGN_KEY" ] || MISSING="$MISSING ANDROID_SIGNING_KEY"
+          [ -n "$SIGN_ALIAS" ] || MISSING="$MISSING ANDROID_ALIAS"
+          [ -n "$SIGN_STORE_PASSWORD" ] || MISSING="$MISSING ANDROID_KEY_STORE_PASSWORD"
+          [ -n "$SIGN_KEY_PASSWORD" ] || MISSING="$MISSING ANDROID_KEY_PASSWORD"
+          if [ -n "$MISSING" ]; then
+            echo "::error::missing Android signing secrets:$MISSING; refusing to publish a debug-signed APK"
+            exit 1
+          fi
+
       - name: Sign APK
-        if: env.SIGN_KEY != ''
-        uses: r0adkll/sign-android-release@v1
+        uses: r0adkll/sign-android-release@349ebdef58775b1e0d8099458af0816dc79b6407 # v1
         id: sign
         with:
           releaseDirectory: ./dist
-          signingKeyBase64: ${{ env.SIGN_KEY }}
-          alias: ${{ env.SIGN_ALIAS }}
-          keyStorePassword: ${{ env.SIGN_STORE_PASSWORD }}
-          keyPassword: ${{ env.SIGN_KEY_PASSWORD }}
+          signingKeyBase64: ${{ secrets.ANDROID_SIGNING_KEY }}
+          alias: ${{ secrets.ANDROID_ALIAS }}
+          keyStorePassword: ${{ secrets.ANDROID_KEY_STORE_PASSWORD }}
+          keyPassword: ${{ secrets.ANDROID_KEY_PASSWORD }}
         env:
           BUILD_TOOLS_VERSION: ${{ env.ANDROID_SIGN_TOOL_VERSION }}
 
-      - name: Publish APK
+      - name: Upload signed APK
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4
+        with:
+          name: rustdesk-custom-android-${{ matrix.arch }}
+          retention-days: 7
+          path: ./dist/*.apk
+          if-no-files-found: error
+
+  publish:
+    name: Publish Android release
+    needs: [build-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed APKs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v4
+        with:
+          pattern: rustdesk-custom-android-*
+          path: ./dist
+          merge-multiple: true
+
+      - name: Publish APKs
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag }}
         run: |
           set -e
-          TAG="${{ env.TAG_NAME }}"
-          APK="$(ls dist/rustdesk-*.apk | head -n1)"
-          if [ -n "${{ steps.sign.outputs.signedReleaseFile }}" ]; then
-            APK="${{ steps.sign.outputs.signedReleaseFile }}"
+          if ! printf '%s' "$TAG_NAME" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'; then
+            echo "::error::invalid tag: $TAG_NAME"
+            exit 1
           fi
-          echo "publishing $APK to $TAG"
-          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK" --repo "${GITHUB_REPOSITORY}" --clobber
+          ls -la ./dist
+          if gh release view "$TAG_NAME" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" ./dist/*.apk --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            gh release create "$TAG" "$APK" --repo "${GITHUB_REPOSITORY}" \
-              --title "$TAG" --notes "Custom RustDesk client $TAG"
+            gh release create "$TAG_NAME" ./dist/*.apk --repo "${GITHUB_REPOSITORY}" \
+              --title "$TAG_NAME" --notes "Custom RustDesk client $TAG_NAME"
           fi

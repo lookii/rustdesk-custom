@@ -17,6 +17,8 @@ import os
 import sys
 
 SIGNATURE_CONTEXT = b"RustDesk update metadata v1\n"
+# Must match UPDATE_SIGNING_KEY_ID in scripts/gen_embedded_config.py, which
+# compiles the derived public key into the client.
 KEY_ID = "2026-custom-ed25519-main"
 ALGORITHM = "ed25519"
 
@@ -27,6 +29,34 @@ def sha256_file(path):
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def verify_existing_metadata(meta_path, sig_path, public_raw):
+    """Return parsed metadata only if its detached signature verifies with our key.
+
+    Never re-sign entries from an unverified sidecar: doing so would launder
+    tampered or foreign entries under our own private key.
+    """
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    with open(meta_path, "rb") as fh:
+        body = fh.read()
+    with open(sig_path, "rb") as fh:
+        envelope = json.load(fh)
+    if envelope.get("schema_version") != 1 or envelope.get("algorithm") != ALGORITHM:
+        raise ValueError("unsupported signature envelope")
+    if envelope.get("key_id") != KEY_ID:
+        raise ValueError("unexpected signature key_id")
+    sig = base64.b64decode(envelope["signature"], validate=True)
+    if len(sig) != 64 or base64.b64encode(sig).decode("ascii") != envelope["signature"]:
+        raise ValueError("invalid signature encoding or length")
+    Ed25519PublicKey.from_public_bytes(public_raw).verify(sig, SIGNATURE_CONTEXT + body)
+    metadata = json.loads(body)
+    if metadata.get("app") != "rustdesk" or metadata.get("package_id") != "rustdesk":
+        raise ValueError("unexpected app or package_id")
+    if not isinstance(metadata.get("artifacts"), list):
+        raise ValueError("artifacts is not a list")
+    return metadata
 
 
 def platform_arch_format(name):
@@ -140,19 +170,27 @@ def main():
         existing_path = os.path.join(args.out_dir, "rustdesk-update.json")
         if os.path.isfile(existing_path):
             try:
-                with open(existing_path, "rb") as fh:
-                    previous = json.load(fh)
-                keep = [a for a in previous.get("artifacts", [])
-                        if a.get("platform") != args.merge_platform]
-                known = {a["url"] for a in artifacts}
-                for a in keep:
-                    if a.get("url") not in known:
-                        artifacts.append(a)
-                        known.add(a.get("url"))
-                print("merged %d artifact(s) from other platforms" % (len(artifacts) - len(keep)),
-                      file=sys.stderr)
+                previous = verify_existing_metadata(
+                    existing_path, existing_path + ".sig", public_raw)
             except Exception as exc:
-                print("could not merge existing metadata (%s); writing this platform only" % exc,
+                print("ignoring existing metadata (%s); writing this platform only" % exc,
+                      file=sys.stderr)
+                previous = None
+            if previous is not None:
+                url_prefix = "https://github.com/%s/releases/download/" % args.repo
+                keep = [a for a in previous["artifacts"]
+                        if isinstance(a, dict)
+                        and a.get("platform") != args.merge_platform
+                        and isinstance(a.get("url"), str)
+                        and a["url"].startswith(url_prefix)]
+                known = {a["url"] for a in artifacts}
+                merged = 0
+                for a in keep:
+                    if a["url"] not in known:
+                        artifacts.append(a)
+                        known.add(a["url"])
+                        merged += 1
+                print("merged %d artifact(s) from other platforms" % merged,
                       file=sys.stderr)
 
     metadata = {

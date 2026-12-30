@@ -42,7 +42,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout upstream source
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: ${{ env.UPSTREAM_REPO }}
           ref: ${{ env.SOURCE_REF }}
@@ -52,10 +52,10 @@ jobs:
       # Key covers every input that can change the output.
       - name: Cache bridge outputs
         id: bridge-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ./bridge-out
-          key: bridge-out-${{ env.BRIDGE_FLUTTER_VERSION }}-${{ env.FLUTTER_RUST_BRIDGE_VERSION }}-${{ hashFiles('src/flutter_ffi.rs') }}
+          key: bridge-out-${{ env.SOURCE_REF }}-${{ env.BRIDGE_FLUTTER_VERSION }}-${{ env.FLUTTER_RUST_BRIDGE_VERSION }}-${{ hashFiles('src/flutter_ffi.rs') }}
 
       - name: Install prerequisites
         if: steps.bridge-cache.outputs.cache-hit != 'true'
@@ -67,27 +67,27 @@ jobs:
 
       - name: Install Rust toolchain
         if: steps.bridge-cache.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # 1.5.5
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: x86_64-unknown-linux-gnu
           components: "rustfmt"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.bridge-cache.outputs.cache-hit != 'true'
         with:
           prefix-key: bridge
 
       - name: Cache bridge deps
         if: steps.bridge-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/flutter_rust_bridge
           key: bridge-${{ env.BRIDGE_FLUTTER_VERSION }}
 
       - name: Install flutter
         if: steps.bridge-cache.outputs.cache-hit != 'true'
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: "stable"
           flutter-version: ${{ env.BRIDGE_FLUTTER_VERSION }}
@@ -125,7 +125,7 @@ jobs:
         run: cp -r ./bridge-out/. ./
 
       - name: Upload bridge artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4
         with:
           name: bridge-artifact-fast
           retention-days: 3
@@ -152,23 +152,37 @@ jobs:
       RD_WEBSOCKET_ID: ${{ secrets.RD_WEBSOCKET_ID }}
       RD_WEBSOCKET_RELAY: ${{ secrets.RD_WEBSOCKET_RELAY }}
       RD_HIDE_NETWORK_UI: ${{ secrets.RD_HIDE_NETWORK_UI }}
+      RD_ALLOW_HIDE_CM: ${{ secrets.RD_ALLOW_HIDE_CM }}
+      UPDATE_SIGNING_SEED_HEX: ${{ secrets.UPDATE_SIGNING_SEED_HEX }}
     steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          if [ -n "$VERSION" ] && ! printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'; then
+            echo "::error::invalid tag: $VERSION"
+            exit 1
+          fi
+          if ! printf '%s' "$SOURCE_REF" | grep -qE '^[A-Za-z0-9._/-]+$'; then
+            echo "::error::invalid upstream ref: $SOURCE_REF"
+            exit 1
+          fi
+
       - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@v7
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v7
         with:
           script: |
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
             core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
 
       - name: Checkout upstream source
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: ${{ env.UPSTREAM_REPO }}
           ref: ${{ env.SOURCE_REF }}
           submodules: recursive
 
       - name: Checkout this pipeline repo (for patches)
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           path: pipeline
 
@@ -225,8 +239,6 @@ jobs:
 
       - name: Generate embedded config from secrets
         shell: bash
-        env:
-          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
         run: python3 ./pipeline/scripts/gen_embedded_config.py src/embedded_config.rs
 
       - name: Sanity-check generated module
@@ -240,38 +252,43 @@ jobs:
               problems.append("byte array lacks commas")
           if re.search(r",\s*,", s):
               problems.append("doubled commas")
-          for sym in ("UPDATE_RELEASE_REPO_OWNER", "unattended_hide_cm", "fn init"):
+          for sym in ("UPDATE_RELEASE_REPO_OWNER", "UPDATE_RELEASE_REPO_NAME",
+                      "UPDATE_SIGNING_KEY_ID", "UPDATE_SIGNING_PUBLIC_KEY",
+                      "LOCKED_ONE_WAY_OPTIONS", "unattended_hide_cm", "fn init"):
               if sym not in s:
                   problems.append(f"missing symbol {sym}")
+          block = s.split('UPDATE_SIGNING_PUBLIC_KEY: [u8; 32] = [', 1)[1].split('];', 1)[0]
+          if all(x.strip() == '0x00' for x in block.split(',') if x.strip()):
+              problems.append("UPDATE_SIGNING_SEED_HEX is missing or invalid")
           print(f"module lines={s.count(chr(10))} problems={problems}")
           if problems:
               raise SystemExit("generated module is invalid: " + "; ".join(problems))
           EOF
 
       - name: Restore bridge files
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v4
         with:
           name: bridge-artifact-fast
           path: ./
 
       - name: Install LLVM and Clang
-        uses: KyleMayes/install-llvm-action@v2
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2
         with:
           version: ${{ env.LLVM_VERSION }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # 1.5.5
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: x86_64-pc-windows-msvc
           components: "rustfmt"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: fastcheck-win
 
       - name: Setup vcpkg with Github Actions binary cache
-        uses: lukka/run-vcpkg@v11
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
           vcpkgDirectory: C:\vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
@@ -304,17 +321,15 @@ jobs:
       # Dart-side). Run only on the patched files plus their import closure
       # via the package root analyze of lib/main.dart's dependencies.
       - name: Install flutter (for dart analyze)
-        if: steps.flutter-cache.outputs.cache-hit != 'true'
-        uses: subosito/flutter-action@v2
+        id: flutter-cache
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: "stable"
           flutter-version: "3.24.5"
           architecture: x64
           cache: true
-        id: flutter-cache
 
       - name: Dart analyze patched files
-        if: steps.flutter-cache.outputs.cache-hit != 'true' || true
         shell: pwsh
         run: |
           flutter pub get --directory flutter
@@ -322,4 +337,5 @@ jobs:
             flutter/lib/main.dart `
             flutter/lib/models/server_model.dart `
             flutter/lib/desktop/pages/server_page.dart `
+            flutter/lib/desktop/pages/desktop_home_page.dart `
             flutter/lib/mobile/widgets/dialog.dart

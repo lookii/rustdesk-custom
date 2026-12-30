@@ -11,17 +11,17 @@ index 49cb2b7..3d3cf8b 100644
  #[cfg(not(any(target_os = "android", target_os = "ios")))]
  mod port_forward;
 diff --git a/src/core_main.rs b/src/core_main.rs
-index 6b437a9..8c8cf15 100644
 --- a/src/core_main.rs
 +++ b/src/core_main.rs
-@@ -33,6 +33,7 @@ pub fn core_main() -> Option<Vec<String>> {
+@@ -56,7 +56,8 @@ pub fn core_main() -> Option<CoreMainAction> {
+     if !crate::common::global_init() {
          return None;
      }
+     #[cfg(not(all(target_os = "linux", feature = "drm")))]
      crate::load_custom_client();
 +    crate::embedded_config::init();
      #[cfg(windows)]
      if !crate::platform::windows::bootstrap() {
-         // return None to terminate the process
 diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
 index f9cc2d6..53ecfc9 100644
 --- a/src/flutter_ffi.rs

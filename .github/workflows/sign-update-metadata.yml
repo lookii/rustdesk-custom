@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout this pipeline repo (for the signing tool)
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           path: pipeline
 
@@ -35,10 +35,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
         run: |
+          if ! printf '%s' "$TAG" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$'; then
+            echo "::error::invalid tag: $TAG"
+            exit 1
+          fi
           # Signing a partial list is the exact bug this workflow exists to fix:
-          # Linux finishes around 02:32, Android's APKs land at 02:42, Windows'
-          # exe/msi at 02:55. Require one asset of every expected kind, not just
-          # a count, so a release that only has Linux packages waits.
+          # require one asset of every expected kind, not just a count.
           want_present() {
             gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" --json assets \
               --jq '[.assets[].name] | join("\n")' 2>/dev/null || true
@@ -52,13 +54,20 @@ jobs:
             echo "$NAMES" | grep -qE 'armeabi-v7a.*\.apk$' || MISSING="$MISSING apk-armv7"
             echo "$NAMES" | grep -qE '\.deb$' || MISSING="$MISSING deb"
             echo "$NAMES" | grep -qE '\.rpm$' || MISSING="$MISSING rpm"
+            echo "$NAMES" | grep -qE '\.dmg$' || MISSING="$MISSING dmg"
             if [ -z "$MISSING" ]; then
-              echo 'all six platform package kinds present'
+              echo 'all seven platform package kinds present'
               break
             fi
             echo "attempt $i: still missing:$MISSING"
             sleep 60
           done
+          if [ -n "$MISSING" ]; then
+            echo '--- assets on the release ---'
+            echo "$NAMES" | sort
+            echo "::error::release $TAG is still missing:$MISSING; refusing to sign incomplete metadata"
+            exit 1
+          fi
           echo '--- assets on the release ---'
           echo "$NAMES" | sort
 
@@ -68,6 +77,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           mkdir -p dist
+          rm -f dist/rustdesk-update.json dist/rustdesk-update.json.sig
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --clobber
           ls -la dist
 
@@ -76,11 +86,11 @@ jobs:
           UPDATE_SIGNING_SEED_HEX: ${{ secrets.UPDATE_SIGNING_SEED_HEX }}
           TAG: ${{ inputs.tag }}
         run: |
-          if [ -z "$UPDATE_SIGNING_SEED_HEX" ]; then
-            echo '::error::secret UPDATE_SIGNING_SEED_HEX is not set; clients cannot verify updates without it.'
+          if ! printf '%s' "$UPDATE_SIGNING_SEED_HEX" | grep -qE '^[0-9a-fA-F]{64}$'; then
+            echo '::error::secret UPDATE_SIGNING_SEED_HEX must be a 64-char hex ed25519 seed; clients cannot verify updates without it.'
             exit 1
           fi
-          python3 -m pip install --quiet cryptography
+          python3 -m pip install --quiet 'cryptography==51.0.1'
           python3 ./pipeline/scripts/sign_update_metadata.py \
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \
@@ -92,7 +102,7 @@ jobs:
           cat dist/rustdesk-update.json
 
       - name: Upload sidecars to the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
