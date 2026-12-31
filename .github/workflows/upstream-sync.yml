@@ -151,7 +151,10 @@ jobs:
         run: |
           TAG="$UPSTREAM_TAG"
           TITLE="Patch validation failed for upstream ${TAG}"
-          EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq 'length')
+          if ! EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq 'length' 2>/dev/null); then
+            echo "::warning::Issues are disabled or unavailable; skipping issue notification."
+            exit 0
+          fi
           if [ "$EXISTING" -eq 0 ]; then
             gh issue create --repo "${GITHUB_REPOSITORY}" \
               --title "${TITLE}" \
@@ -234,7 +237,10 @@ jobs:
         run: |
           TAG="$UPSTREAM_TAG"
           TITLE="Build pins changed for upstream ${TAG}"
-          EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq 'length')
+          if ! EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq 'length' 2>/dev/null); then
+            echo "::warning::Issues are disabled or unavailable; skipping issue notification."
+            exit 0
+          fi
           if [ "$EXISTING" -eq 0 ]; then
             gh issue create --repo "${GITHUB_REPOSITORY}" \
               --title "${TITLE}" \
@@ -258,17 +264,15 @@ jobs:
             --ref "$BRANCH_NAME" -f tag="$TAG" -f upstream_ref="$TAG"
           echo "fast-check dispatched at ${T0}, waiting for the run to appear..."
           RUN_ID=""
-          for i in $(seq 1 12); do
+          for i in $(seq 1 18); do
             sleep 10
-            RUN_ID=$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/fast-check.yml/runs" \
-              -f per_page=5 -f created=">=${T0}" \
-              --jq '.workflow_runs | map(select(.head_branch == $branch)) | .[0].id // empty' \
-              --arg branch "$BRANCH_NAME" 2>/dev/null || true)
-            # gh api switches to POST as soon as a -f/-F field is present, and POST
-            # to this endpoint answers 404 with a JSON error body - so only a bare
-            # number counts as a real run id. The break stays an if: "&& break"
-            # returns non-zero while the run is missing, which `set -e` turns into
-            # an abort on the very first poll.
+            # Keep query parameters in the URL: -f/-F forces gh api to POST,
+            # which this GET-only endpoint answers with 404.
+            RUN_ID=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/fast-check.yml/runs?per_page=20" \
+              --jq '.workflow_runs
+                | map(select(.head_branch == $branch and .event == "workflow_dispatch" and .created_at >= $t0))
+                | sort_by(.created_at) | reverse | .[0].id // empty' \
+              --arg branch "$BRANCH_NAME" --arg t0 "$T0" 2>/dev/null || true)
             case "$RUN_ID" in ''|*[!0-9]*) RUN_ID="" ;; esac
             if [ -n "$RUN_ID" ]; then break; fi
           done
@@ -303,7 +307,10 @@ jobs:
         run: |
           TAG="$UPSTREAM_TAG"
           TITLE="Compile gate failed for upstream ${TAG}"
-          EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq 'length')
+          if ! EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq 'length' 2>/dev/null); then
+            echo "::warning::Issues are disabled or unavailable; skipping issue notification."
+            exit 0
+          fi
           if [ "$EXISTING" -eq 0 ]; then
             gh issue create --repo "${GITHUB_REPOSITORY}" \
               --title "${TITLE}" \
@@ -350,7 +357,10 @@ jobs:
         run: |
           TAG="$UPSTREAM_TAG"
           TITLE="Upstream sync failed for ${TAG:-unknown}"
-          EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq 'length')
+          if ! EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq 'length' 2>/dev/null); then
+            echo "::warning::Issues are disabled or unavailable; skipping issue notification."
+            exit 0
+          fi
           if [ "$EXISTING" -eq 0 ]; then
             gh issue create --repo "${GITHUB_REPOSITORY}" \
               --title "${TITLE}" \
