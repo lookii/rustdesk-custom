@@ -266,18 +266,21 @@ jobs:
           RUN_ID=""
           for i in $(seq 1 18); do
             sleep 10
-            # Keep query parameters in the URL: -f/-F forces gh api to POST,
-            # which this GET-only endpoint answers with 404.
+            # Keep query parameters in the URL: -f/-F forces gh api to POST.
+            # gh api --jq has no --arg, so filter the raw JSON with system jq.
             RUN_ID=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/fast-check.yml/runs?per_page=20" \
-              --jq '.workflow_runs
-                | map(select(.head_branch == $branch and .event == "workflow_dispatch" and .created_at >= $t0))
-                | sort_by(.created_at) | reverse | .[0].id // empty' \
-              --arg branch "$BRANCH_NAME" --arg t0 "$T0" 2>/dev/null || true)
+              2>/tmp/gate-api.err | jq -r \
+                --arg branch "$BRANCH_NAME" --arg t0 "$T0" \
+                '.workflow_runs
+                  | map(select(.head_branch == $branch and .event == "workflow_dispatch" and .created_at >= $t0))
+                  | sort_by(.created_at) | reverse | .[0].id // empty' \
+              2>/dev/null || true)
             case "$RUN_ID" in ''|*[!0-9]*) RUN_ID="" ;; esac
             if [ -n "$RUN_ID" ]; then break; fi
           done
           if [ -z "$RUN_ID" ] ; then
             echo "::error::fast-check run did not appear"
+            cat /tmp/gate-api.err 2>/dev/null || true
             exit 1
           fi
           echo "Watching fast-check run ${RUN_ID}"
